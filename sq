@@ -1,0 +1,1555 @@
+#!/usr/bin/env python3
+"""sq - a slurm-like job queue for one shared node.
+
+  sq gpu -- CMD             use the GPU, shared with other non-perf jobs
+  sq gpu perf -- CMD        exclusive use of the GPU
+  sq gpu cpu perf -- CMD    exclusive use of the GPU and the CPU
+
+A single root daemon (`sq daemon`, run by systemd as sqd.service) owns one
+queue for all users; `sq` talks to it over a Unix socket. The kernel tells the
+daemon who is calling (SO_PEERCRED / SO_PEERGROUPS) and the job runs with that
+uid, gid and groups, in the caller's directory, with the caller's environment,
+umask and resource limits. Foreground jobs (the default) are handed the
+caller's stdin/stdout/stderr over the socket, so `sq gpu -- cmd` behaves like
+`cmd`, except that it waits for its turn.
+"""
+
+import contextlib
+import functools
+import json
+import math
+import os
+import pwd
+import resource
+import selectors
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import stat
+import struct
+import subprocess
+import sys
+import time
+import traceback
+
+USAGE = """\
+usage: sq [OPTIONS] RESOURCE... -- COMMAND [ARG...]   run COMMAND once its resources are free
+       sq ls [-a]               show the queue (-a: include finished jobs)
+       sq log [-f] JOBID        print a job's log file (-f: follow until the job ends)
+       sq wait JOBID...         wait for jobs; exit with the first failure's status
+       sq cancel JOBID... | -a  cancel jobs (-a: all of your queued and running jobs)
+       sq info JOBID...         show job details
+       sq quota                 show every user's quota balance
+       sq shame [-n N]          show the last N entries of the pillar of shame
+       sq blame [clear]         show what disturbed your perf jobs (clear: dismiss the list)
+       sq clean                 forget your finished jobs and delete their logs
+       sq daemon                run the queue daemon (normally started by systemd)
+
+resources (only perf jobs ever block anything):
+  gpu              use the GPU; never waits for other non-perf jobs
+  cpu              use the CPU (the default when no resource is named)
+  gpu perf         exclusive GPU: waits until no other job uses the GPU and keeps
+                   new GPU jobs out while it runs
+  cpu perf         exclusive CPU (does not block `gpu perf` jobs)
+  gpu cpu perf     exclusive GPU and CPU
+
+options:
+  -b, --bg           submit in the background: print the job id and return; output
+                     goes to a log file (see `sq log`)
+  -o, --output FILE  send stdout+stderr to FILE instead of the terminal/default log
+  -n, --name NAME    name shown in `sq ls` instead of the command
+  -q, --quiet        no status messages (with -b: print only the job id)
+
+The job runs as you, in the current directory, with your environment, umask and
+limits. Foreground jobs use this terminal's stdin/stdout/stderr; Ctrl-C, Ctrl-\\
+and Ctrl-Z reach the job, and sq exits with the job's exit status."""
+
+NONE, SHARED, EXCL = 0, 1, 2
+RESOURCES = ("gpu", "cpu")
+ACTIVE = ("PENDING", "RUNNING")
+
+SOCKET_PATH = os.environ.get("SQ_SOCKET", "/run/sq/sqd.sock")
+STATE_DIR = os.environ.get("SQ_STATE_DIR", "/var/lib/sq")
+LOG_DIR = os.environ.get("SQ_LOG_DIR", "/var/log/sq")
+CONFIG_PATH = os.environ.get("SQ_CONFIG", "/etc/sq.conf")
+
+CONFIG_DEFAULTS = {
+    "quota_threshold_hours": 1.0,  # a job is picked only if its user's quota is above this
+    "refill_hours": 1.0,           # added to every user when no queued job's user is above it
+    "quota_cap_hours": 24.0,       # balances never grow beyond this (0: no cap)
+    "cpu_heavy_cores": 1.0,        # a non-sq process group using this many cores disturbs cpu perf
+    "gpu_heavy_sm": 10.0,          # a non-sq process using this % of the GPU's SMs disturbs gpu perf
+    "monitor_interval": 10.0,      # seconds between interference checks while perf jobs run
+    "kill_wait": 30.0,             # seconds between SIGTERM and SIGKILL when cancelling
+    "min_uid": 1000,               # processes of lower uids (root, system daemons) are never flagged
+}
+
+RLIMITS = ("RLIMIT_AS", "RLIMIT_CORE", "RLIMIT_CPU", "RLIMIT_DATA", "RLIMIT_FSIZE", "RLIMIT_MEMLOCK",
+           "RLIMIT_MSGQUEUE", "RLIMIT_NICE", "RLIMIT_NOFILE", "RLIMIT_NPROC", "RLIMIT_RTPRIO",
+           "RLIMIT_SIGPENDING", "RLIMIT_STACK")
+SIGNALS = ("INT", "TERM", "HUP", "QUIT", "KILL", "USR1", "USR2", "STOP", "CONT")
+STOPPING_SIGNALS = ("INT", "TERM", "HUP", "QUIT", "KILL")
+SO_PEERGROUPS = getattr(socket, "SO_PEERGROUPS", 59)
+TICK = 1.0
+LEFTOVER_WAIT = 5.0
+MAX_REQUEST = 8 << 20
+
+
+class SqError(Exception):
+    pass
+
+
+def note(msg):
+    print(f"sq: {msg}", file=sys.stderr, flush=True)
+
+
+def label(gpu, cpu):
+    words = [name for name, level in (("gpu", gpu), ("cpu", cpu)) if level]
+    if EXCL in (gpu, cpu):
+        words.append("perf")
+    return " ".join(words)
+
+
+def printable(s):
+    """Neutralise control characters so other users' strings cannot drive our terminal."""
+    return "".join(c if c.isprintable() else "?" for c in s)
+
+
+def user_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def fmt_time(t):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else "-"
+
+
+def fmt_dur(sec):
+    sec = int(max(0, sec))
+    d, sec = divmod(sec, 86400)
+    h, sec = divmod(sec, 3600)
+    m, s = divmod(sec, 60)
+    return f"{d}-{h:02}:{m:02}:{s:02}" if d else f"{h}:{m:02}:{s:02}"
+
+
+# ======================================================================= scheduling
+
+def conflicts(a, b):
+    """Two jobs conflict if they claim a common resource and one of them claims it exclusively."""
+    return any(getattr(a, r) and getattr(b, r) and EXCL in (getattr(a, r), getattr(b, r))
+               for r in RESOURCES)
+
+
+def refills_needed(balance, threshold, step):
+    """How many refills it takes for `balance` to rise above `threshold`."""
+    return math.floor((threshold - balance) / step) + 1 if balance <= threshold else 0
+
+
+def refill(balances, count, step, cap):
+    """Add `count` refills of `step` seconds to every user, never pushing anyone above `cap`."""
+    for uid, b in balances.items():
+        new = b + count * step
+        balances[uid] = new if not cap else max(b, min(cap, new))
+
+
+def plan(running, pending, balances, threshold, step, cap):
+    """Decide which pending jobs start now.
+
+    Picking order: walk the queue (submission order) and take the first job whose
+    user's quota is above `threshold`; if there is none, add `step` to every user
+    and walk again. Each picked job starts if it conflicts with no running job and
+    with no job picked before it; otherwise it waits, and its claim keeps later
+    conflicting jobs out, so exclusive jobs cannot be starved.
+
+    `balances` (uid -> seconds) is refilled in place. Returns (jobs to start,
+    {waiting job id: the closest job ahead of it that it conflicts with},
+    number of refills applied).
+    """
+    holders, queue = list(running), list(pending)
+    start, waiting, refills = [], {}, 0
+    while queue:
+        job = next((j for j in queue if balances[j.uid] > threshold), None)
+        if job is None:
+            # Repeating "add one refill and walk again" until someone qualifies.
+            k = min(refills_needed(balances[j.uid], threshold, step) for j in queue)
+            refill(balances, k, step, cap)
+            refills += k
+            continue
+        queue.remove(job)
+        blocker = next((h for h in reversed(holders) if conflicts(job, h)), None)  # closest ahead in line
+        if blocker is None:
+            start.append(job)
+        else:
+            waiting[job.id] = blocker
+        holders.append(job)
+    return start, waiting, refills
+
+
+def charge_usage(running, seconds, balances):
+    """Bill `seconds` of wall time: per resource, split evenly across the users using it."""
+    for r in RESOURCES:
+        users = {j.uid for j in running if getattr(j, r)}
+        for uid in users:
+            balances[uid] -= seconds / len(users)
+
+
+# ======================================================================= client
+
+class Channel:
+    """Newline-delimited JSON over the daemon's Unix socket (blocking, client side)."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock.connect(SOCKET_PATH)
+        except OSError as e:
+            raise SqError(f"cannot reach the sq daemon at {SOCKET_PATH}: {e.strerror or e} "
+                          "(is it running? try `systemctl status sqd`)")
+        self.buf = b""
+
+    def send(self, msg, fds=()):
+        data = (json.dumps(msg) + "\n").encode()
+        sent = socket.send_fds(self.sock, [data], list(fds)) if fds else 0
+        self.sock.sendall(data[sent:])
+
+    def recv(self):
+        while b"\n" not in self.buf:
+            chunk = self.sock.recv(1 << 16)
+            if not chunk:
+                return None
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def close(self):
+        self.sock.close()
+
+
+def call(op, **fields):
+    ch = Channel()
+    try:
+        ch.send(dict(fields, op=op))
+        reply = ch.recv()
+    finally:
+        ch.close()
+    if reply is None:
+        raise SqError("the daemon closed the connection")
+    if not reply.get("ok"):
+        raise SqError(reply.get("error", "request failed"))
+    return reply
+
+
+def caller_cwd():
+    """The caller's directory, keeping the shell's logical path ($PWD) when it is accurate."""
+    try:
+        cwd = os.getcwd()
+    except FileNotFoundError:
+        raise SqError("the current directory no longer exists")
+    logical = os.environ.get("PWD")
+    if logical and os.path.isabs(logical):
+        try:
+            if os.path.samefile(logical, cwd):
+                return logical
+        except OSError:
+            pass
+    return cwd
+
+
+def std_fd(fd, flags):
+    try:
+        os.fstat(fd)
+        return fd
+    except OSError:  # closed (e.g. started from cron): use /dev/null like a shell would
+        return os.open(os.devnull, flags)
+
+
+def cmd_submit(args):
+    if "--" not in args:
+        raise SqError("missing '--' before the command (see `sq -h`)")
+    i = args.index("--")
+    head, command = args[:i], args[i + 1:]
+    if not command:
+        raise SqError("no command given after '--'")
+    bg = quiet = False
+    name = output = None
+    words = set()
+    it = iter(head)
+    for a in it:
+        if a in ("-b", "--bg"):
+            bg = True
+        elif a in ("-q", "--quiet"):
+            quiet = True
+        elif a in ("-n", "--name", "-o", "--output") or a.startswith(("--name=", "--output=")):
+            opt, eq, val = a.partition("=")
+            if not eq:
+                val = next(it, None)
+                if val is None:
+                    raise SqError(f"{a} needs a value")
+            if opt in ("-n", "--name"):
+                name = val
+            else:
+                output = os.path.abspath(val)
+        elif a in ("gpu", "cpu", "perf"):
+            words.add(a)
+        else:
+            raise SqError(f"unknown resource or option {a!r} (resources: gpu, cpu, perf)")
+    named = words & {"gpu", "cpu"}
+    if "perf" in words and not named:
+        raise SqError("'perf' makes resources exclusive; say which: gpu, cpu, or both")
+    level = EXCL if "perf" in words else SHARED
+    gpu = level if "gpu" in named else NONE
+    cpu = level if "cpu" in named or not named else NONE
+
+    umask = os.umask(0)
+    os.umask(umask)
+    rlimits = {r: list(resource.getrlimit(getattr(resource, r))) for r in RLIMITS if hasattr(resource, r)}
+    fds = []
+    if output:
+        try:
+            fds.append(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o666))
+        except OSError as e:
+            raise SqError(f"cannot open {output}: {e.strerror}")
+    if not bg:
+        out = fds[0] if fds else std_fd(1, os.O_WRONLY)
+        fds = [std_fd(0, os.O_RDONLY), out, out if output else std_fd(2, os.O_WRONLY)]
+    request = {
+        "op": "submit", "argv": command, "cwd": caller_cwd(), "env": dict(os.environ),
+        "umask": umask, "rlimits": rlimits, "gpu": gpu, "cpu": cpu, "name": name,
+        "mode": "bg" if bg else "fg", "output": output, "nfds": len(fds),
+    }
+    ch = Channel()
+    ch.send(request, fds)
+    reply = ch.recv()
+    if reply is None or not reply.get("ok"):
+        raise SqError(reply.get("error", "submission failed") if reply else "the daemon closed the connection")
+    jid = reply["id"]
+    if bg:
+        ch.close()
+        if quiet:
+            print(jid)
+        else:
+            print(f"Submitted job {jid} ({label(gpu, cpu)}), output: {reply['output']}")
+        return 0
+    return run_attached(ch, jid, quiet)
+
+
+def run_attached(ch, jid, quiet):
+    """Relay a foreground job: forward our signals to it, report its progress, return its status."""
+    last = []
+
+    def forward(sig, frame):
+        last.append(sig)
+        try:
+            ch.send({"op": "signal", "sig": signal.Signals(sig).name[3:]})
+        except OSError:
+            pass
+
+    def suspend(sig, frame):  # Ctrl-Z: stop the job, then ourselves; resume both on `fg`/`bg`
+        try:
+            ch.send({"op": "signal", "sig": "STOP"})
+        except OSError:
+            pass
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTSTP)
+        signal.signal(signal.SIGTSTP, suspend)
+        try:
+            ch.send({"op": "signal", "sig": "CONT"})
+        except OSError:
+            pass
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2):
+        signal.signal(sig, forward)
+    signal.signal(signal.SIGTSTP, suspend)
+
+    waited = False
+    while True:
+        event = ch.recv()
+        if event is None:
+            note(f"lost the connection to the daemon; job {jid} is cancelled")
+            return 1
+        kind = event.get("event")
+        if kind == "waiting":
+            waited = True
+            if not quiet:
+                note(f"job {jid} waits for job {event['blocker']} "
+                     f"({printable(event['blocker_user'])}, {event['blocker_resources']})")
+        elif kind == "started":
+            if waited and not quiet:
+                note(f"job {jid} started")
+        elif kind == "message":
+            print(event["text"], file=sys.stderr, flush=True)
+        elif kind == "finished":
+            if event.get("disturbed"):  # shown even with -q: the results may be off
+                note(f"job {jid} was disturbed by {event['disturbed']} heavy process(es) that did not go "
+                     f"through sq; see `sq info {jid}`")
+            if event["exit_code"] is not None:
+                return event["exit_code"]
+            if not quiet:
+                note(f"job {jid} {event['state'].lower()}")
+            return 128 + last[-1] if last else 1
+
+
+def parse_ids(args):
+    if not args:
+        raise SqError("expected one or more job ids")
+    try:
+        return [int(a) for a in args]
+    except ValueError:
+        raise SqError(f"job ids must be integers: {' '.join(args)}")
+
+
+def describe(job):
+    return printable(job["name"] or shlex.join(job["argv"]))
+
+
+def print_table(rows):
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]) - 1)]
+    width = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+    for r in rows:
+        line = "  ".join([r[0].rjust(widths[0])] + [c.ljust(w) for c, w in zip(r[1:-1], widths[1:])] + [r[-1]])
+        if width and len(line) > width:
+            line = line[:width - 1] + "…"
+        print(line)
+
+
+def cmd_ls(args):
+    show_all = False
+    for a in args:
+        if a not in ("-a", "--all"):
+            raise SqError(f"unknown option for ls: {a}")
+        show_all = True
+    jobs = call("list", all=show_all)["jobs"]
+    now = time.time()
+    rows = [["JOBID", "STATE", "USER", "RESOURCES", "TIME", "INFO", "COMMAND"]]
+    for j in jobs:
+        if j["state"] == "PENDING":
+            elapsed, info = now - j["submitted"], j["reason"] or ""
+        elif j["state"] == "RUNNING":
+            elapsed, info = now - j["started"], ""
+        else:
+            elapsed = (j["ended"] or now) - j["started"] if j["started"] else 0
+            info = f"exit {j['exit_code']}" if j["exit_code"] is not None else (j["reason"] or "")
+        if j["disturbed"]:
+            info = ", ".join(filter(None, [info, "disturbed"]))
+        rows.append([str(j["id"]), j["state"], printable(j["user"]), label(j["gpu"], j["cpu"]),
+                     fmt_dur(elapsed), info, describe(j)])
+    print_table(rows)
+    return 0
+
+
+def get_jobs(ids):
+    return call("info", ids=ids)["jobs"]
+
+
+def cmd_log(args):
+    follow = "-f" in args or "--follow" in args
+    ids = parse_ids([a for a in args if a not in ("-f", "--follow")])
+    if len(ids) != 1:
+        raise SqError("log takes exactly one job id")
+    job = get_jobs(ids)[0]
+    if not job.get("output"):
+        if "output" not in job:
+            raise SqError(f"job {job['id']} belongs to {job['user']}")
+        raise SqError(f"job {job['id']} wrote to the terminal it was started from; it has no log file")
+    try:
+        f = open(job["output"], "rb")
+    except OSError as e:
+        raise SqError(f"cannot read {job['output']}: {e.strerror}")
+    out = sys.stdout.buffer
+    with f:
+        while True:
+            chunk = f.read(1 << 16)
+            if chunk:
+                out.write(chunk)
+                continue
+            out.flush()
+            if not follow:
+                return 0
+            if get_jobs(ids)[0]["state"] not in ACTIVE:
+                out.write(f.read())  # whatever arrived after our last read
+                out.flush()
+                return 0
+            time.sleep(0.5)
+
+
+def cmd_wait(args):
+    ids = parse_ids(args)
+    while True:
+        jobs = get_jobs(ids)
+        if all(j["state"] not in ACTIVE for j in jobs):
+            break
+        time.sleep(0.5)
+    rc = 0
+    for j in jobs:
+        notes = [f"exit {j['exit_code']}"] if j["exit_code"] is not None else []
+        if j["disturbed"]:
+            notes.append("disturbed")
+        print(f"job {j['id']} {j['state']}" + (f" ({', '.join(notes)})" if notes else ""))
+        if j["state"] != "COMPLETED" and rc == 0:
+            rc = j["exit_code"] or 1
+    return rc
+
+
+def cmd_cancel(args):
+    reply = call("cancel", all=True) if args in (["-a"], ["--all"]) else call("cancel", ids=parse_ids(args))
+    for line in reply["messages"]:
+        print(line)
+    return 0 if reply["all_ok"] else 1
+
+
+def cmd_info(args):
+    for n, j in enumerate(get_jobs(parse_ids(args))):
+        if n:
+            print()
+        fields = [
+            ("job", f"{j['id']}  {j['state']}" + (f"  ({j['reason']})" if j["reason"] else "")),
+            ("user", printable(j["user"])),
+            ("name", printable(j["name"] or "-")),
+            ("resources", label(j["gpu"], j["cpu"])),
+            ("command", printable(shlex.join(j["argv"]))),
+            ("mode", "background" if j["mode"] == "bg" else "foreground"),
+            ("submitted", fmt_time(j["submitted"])),
+            ("started", fmt_time(j["started"])),
+            ("ended", fmt_time(j["ended"])),
+            ("exit code", "-" if j["exit_code"] is None else str(j["exit_code"])),
+        ]
+        if "cwd" in j:  # only shown to the job's owner
+            fields += [("directory", j["cwd"]), ("output", j["output"] or "(terminal)")]
+        if j["disturbed"]:
+            fields += [("disturbed", f"{fmt_time(d['time'])}  {d['resource']} {d['usage']} by {printable(d['user'])}"
+                                     f" (pid {d['pid']}): {printable(d['command'])}") for d in j["disturbed"]]
+        elif EXCL in (j["gpu"], j["cpu"]) and j["started"]:
+            fields.append(("disturbed", "no (monitored while it ran)"))
+        for k, v in fields:
+            print(f"{k + ':':<12}{v}")
+    return 0
+
+
+def cmd_quota(args):
+    if args:
+        raise SqError("quota takes no arguments")
+    reply = call("quota")
+    print(f"A job is picked only if its user's quota is above {reply['threshold_hours']:g}h; when no queued "
+          f"job qualifies, every user gets +{reply['refill_hours']:g}h"
+          + (f" (up to {reply['cap_hours']:g}h)." if reply["cap_hours"] else "."))
+    rows = [["UID", "USER", "QUOTA", "RUNNING", "PENDING"]]
+    for u in reply["users"]:
+        rows.append([str(u["uid"]), printable(u["user"]), f"{u['balance'] / 3600:+.2f}h",
+                     str(u["running"]), str(u["pending"])])
+    print_table(rows)
+    return 0
+
+
+def cmd_shame(args):
+    lines = 20
+    if args:
+        if len(args) != 2 or args[0] != "-n" or not args[1].isdigit():
+            raise SqError("usage: sq shame [-n N]")
+        lines = int(args[1])
+    for line in call("shame", lines=lines)["lines"]:
+        print(printable(line))
+    return 0
+
+
+def cmd_blame(args):
+    if args == ["clear"]:
+        print(f"Cleared {call('blame', clear=True)['cleared']} disturbance report(s)")
+        return 0
+    if args:
+        raise SqError("usage: sq blame [clear]")
+    rows = call("blame")["disturbances"]
+    if not rows:
+        print("Nothing has disturbed your perf jobs.")
+        return 0
+    me = os.getuid()
+    for n, d in enumerate(rows):
+        if n == 0 or d["job"] != rows[n - 1]["job"]:
+            owner = "" if d["owner"] == me else f", {user_name(d['owner'])}"
+            print(f"{'' if n == 0 else chr(10)}job {d['job']} ({d['job_label']}{owner}): {printable(d['job_command'])}")
+        print(f"  {fmt_time(d['time'])}  {d['resource']} {d['usage']}  by {printable(d['user'])} "
+              f"(pid {d['pid']}): {printable(d['command'])}")
+    return 0
+
+
+def cmd_clean(args):
+    if args:
+        raise SqError("clean takes no arguments")
+    print(f"Removed {call('clean')['removed']} finished job(s)")
+    return 0
+
+
+# ======================================================================= daemon
+
+_boot_id = None
+
+
+def read_stat(pid):
+    """Fields 3.. of /proc/PID/stat (state, ppid, pgrp, session, ...) as bytes, or None."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return data[data.rindex(b")") + 2:].split()
+
+
+def proc_ident(pid):
+    """A token naming a live process even across PID reuse, or None if it is gone."""
+    global _boot_id
+    if _boot_id is None:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            _boot_id = f.read().strip()
+    fields = read_stat(pid)
+    if fields is None or fields[0] in (b"Z", b"X"):
+        return None
+    return f"{_boot_id}:{int(fields[19])}"
+
+
+def session_members(sid, exclude=()):
+    pids = []
+    for name in os.listdir("/proc"):
+        if name.isdigit() and int(name) not in exclude:
+            fields = read_stat(name)
+            if fields and fields[0] not in (b"Z", b"X") and int(fields[3]) == sid:
+                pids.append(int(name))
+    return pids
+
+
+def signal_session(sid, sig):
+    """Signal everything in a job's session: its process group and any stragglers in other groups."""
+    for target in [-sid] + session_members(sid):
+        try:
+            os.kill(target, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def exited(pid):
+    """Has our child `pid` exited? Leaves it unreaped so its PID/PGID/SID stay reserved."""
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+
+
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        if args:
+            text = shlex.join(args)
+        else:
+            with open(f"/proc/{pid}/comm") as f:
+                text = f"[{f.read().strip()}]"
+    except OSError:
+        text = f"[pid {pid}]"
+    return printable(text[:500])
+
+
+def parse_pmon(text):
+    """(pid, sm%) for each process in `nvidia-smi pmon -c 1 -s u` output."""
+    cols, procs = None, []
+    for line in text.splitlines():
+        if line.startswith("#"):
+            if cols is None:
+                cols = line[1:].split()
+            continue
+        values = line.split()
+        if not cols or "pid" not in cols or "sm" not in cols or len(values) < len(cols) - 1:
+            continue
+        row = dict(zip(cols, values))
+        try:
+            pid = int(row["pid"])
+            sm = float(row["sm"]) if row["sm"] not in ("-", "") else 0.0
+        except ValueError:
+            continue
+        procs.append((pid, sm))
+    return procs
+
+
+def load_config():
+    cfg = dict(CONFIG_DEFAULTS)
+    try:
+        with open(CONFIG_PATH) as f:
+            for n, line in enumerate(f, 1):
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                key, eq, value = (s.strip() for s in line.partition("="))
+                if not eq or key not in cfg:
+                    raise SystemExit(f"{CONFIG_PATH}:{n}: unknown setting {key!r}")
+                cfg[key] = type(CONFIG_DEFAULTS[key])(value)
+    except FileNotFoundError:
+        pass
+    if cfg["refill_hours"] <= 0:
+        raise SystemExit("refill_hours must be positive")
+    if cfg["quota_cap_hours"] and cfg["quota_cap_hours"] <= cfg["quota_threshold_hours"]:
+        raise SystemExit("quota_cap_hours must be 0 (no cap) or above quota_threshold_hours")
+    return cfg
+
+
+def child_setup(uid, gid, groups, cwd, rlimits, as_root):
+    """Runs in the forked child before exec: become the caller, then enter the caller's directory.
+
+    The directory is entered only after dropping privileges, so a user can only
+    start jobs in directories they can reach themselves."""
+    try:
+        if as_root:
+            os.setgroups(groups)
+            os.setgid(gid)
+            os.setuid(uid)  # as root this also sets the saved uid: no way back
+        for name, (soft, hard) in rlimits.items():
+            r = getattr(resource, name)
+            try:
+                resource.setrlimit(r, (soft, hard))  # unprivileged: only lowering works...
+            except (OSError, ValueError):
+                try:
+                    resource.setrlimit(r, (soft, resource.getrlimit(r)[1]))  # ...so keep at least the soft limit
+                except (OSError, ValueError):
+                    pass
+        os.chdir(cwd)
+    except OSError as e:
+        os.write(2, f"sq: cannot start the job in {cwd}: {e.strerror}\n".encode())
+        os._exit(126)
+
+
+class Job:
+    COLUMNS = ("id", "uid", "gid", "groups", "user", "name", "argv", "cwd", "env", "umask", "rlimits",
+               "gpu", "cpu", "mode", "output", "own_log", "state", "reason", "submitted", "started",
+               "ended", "exit_code", "pid", "ident")
+    JSON = ("groups", "argv", "env", "rlimits")
+
+    def __init__(self, **fields):
+        for c in self.COLUMNS:
+            setattr(self, c, fields.get(c))
+        self.fds = []          # descriptors handed over by the client (terminal, -o file) or our log fd
+        self.conn = None       # the client connection of a foreground job
+        self.proc = None
+        self.pidfd = None
+        self.cancelled = False    # cancelled by `sq cancel`, a lost client or shutdown
+        self.interrupted = False  # the foreground client forwarded a terminating signal
+        self.kill_at = None
+        self.leftover_at = None
+        self.alerted = set()
+
+    @classmethod
+    def from_row(cls, row):
+        fields = dict(row)
+        for c in cls.JSON:
+            if fields[c] is not None:
+                fields[c] = json.loads(fields[c])
+        return cls(**fields)
+
+    def column(self, c):
+        v = getattr(self, c)
+        return json.dumps(v) if c in self.JSON and v is not None else v
+
+    def public(self, viewer):
+        d = {c: getattr(self, c) for c in ("id", "uid", "user", "name", "argv", "gpu", "cpu", "mode", "state",
+                                           "reason", "submitted", "started", "ended", "exit_code")}
+        if viewer in (self.uid, 0):
+            d.update(cwd=self.cwd, output=self.output)
+        return d
+
+
+class RequestError(Exception):
+    pass
+
+
+class Conn:
+    """One client connection: newline-delimited JSON plus file descriptors (SCM_RIGHTS)."""
+
+    def __init__(self, daemon, sock):
+        self.d, self.sock = daemon, sock
+        self.inbuf, self.outbuf, self.fds = b"", b"", []
+        self.job = None
+        self.closing = self.closed = False
+        pid, self.uid, self.gid = struct.unpack("3i", sock.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        try:
+            raw = sock.getsockopt(socket.SOL_SOCKET, SO_PEERGROUPS, 4 * 65536)
+            self.groups = list(struct.unpack(f"{len(raw) // 4}I", raw))
+        except OSError:
+            self.groups = os.getgrouplist(user_name(self.uid), self.gid)
+        daemon.sel.register(sock, selectors.EVENT_READ, ("conn", self))
+
+    def on_event(self, mask):
+        if mask & selectors.EVENT_WRITE:
+            self.flush()
+        if mask & selectors.EVENT_READ and not self.closed:
+            self.read()
+
+    def read(self):
+        try:
+            data, fds, flags, _ = socket.recv_fds(self.sock, 1 << 16, 8)
+        except BlockingIOError:
+            return
+        except OSError:
+            self.close()
+            return
+        self.fds += fds
+        if flags & socket.MSG_CTRUNC or len(self.inbuf) + len(data) > MAX_REQUEST:
+            self.close()
+            return
+        if not data:
+            self.close()
+            return
+        self.inbuf += data
+        while b"\n" in self.inbuf and not self.closed:
+            line, self.inbuf = self.inbuf.split(b"\n", 1)
+            try:
+                msg = json.loads(line)
+                if not isinstance(msg, dict):
+                    raise ValueError
+            except ValueError:
+                self.send({"ok": False, "error": "malformed request"})
+                self.finish()
+                return
+            self.d.handle(self, msg)
+            self.close_fds()  # any descriptor a request did not take over
+
+    def take_fds(self, n):
+        if len(self.fds) != n:
+            raise RequestError(f"expected {n} file descriptor(s), got {len(self.fds)}")
+        fds, self.fds = self.fds, []
+        return fds
+
+    def close_fds(self):
+        for fd in self.fds:
+            os.close(fd)
+        self.fds = []
+
+    def send(self, obj):
+        if not self.closed:
+            self.outbuf += (json.dumps(obj) + "\n").encode()
+            self.flush()
+
+    def flush(self):
+        try:
+            if self.outbuf:
+                self.outbuf = self.outbuf[self.sock.send(self.outbuf):]
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.close()
+            return
+        if self.closing and not self.outbuf:
+            self.close()
+            return
+        events = selectors.EVENT_READ | (selectors.EVENT_WRITE if self.outbuf else 0)
+        self.d.sel.modify(self.sock, events, ("conn", self))
+
+    def finish(self):
+        """Close once everything queued has been sent."""
+        self.closing = True
+        self.flush()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.d.sel.unregister(self.sock)
+        self.sock.close()
+        self.close_fds()
+        job, self.job = self.job, None
+        if job is not None and job.state in ACTIVE:
+            job.conn = None
+            self.d.cancel(job, "client disconnected")
+
+
+class Daemon:
+    def __init__(self):
+        self.cfg = load_config()
+        self.root = os.geteuid() == 0
+        self.job_logs = os.path.join(STATE_DIR, "logs")
+        self.alert_log = os.path.join(LOG_DIR, "alerts.log")
+        self.shame_log = os.path.join(LOG_DIR, "pillarofshame.log")
+        for path, mode in ((STATE_DIR, 0o711), (self.job_logs, 0o711), (LOG_DIR, 0o755)):
+            os.makedirs(path, mode, exist_ok=True)
+            os.chmod(path, mode)
+        os.umask(0o077)  # queue.db and its -wal file hold queued jobs' environments
+        self.db = sqlite3.connect(os.path.join(STATE_DIR, "queue.db"), isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uid INTEGER NOT NULL, gid INTEGER NOT NULL, groups TEXT NOT NULL, user TEXT NOT NULL,
+                name TEXT, argv TEXT NOT NULL, cwd TEXT NOT NULL, env TEXT, umask INTEGER, rlimits TEXT,
+                gpu INTEGER NOT NULL, cpu INTEGER NOT NULL,
+                mode TEXT NOT NULL,       -- fg: attached to a client; bg: background
+                output TEXT,              -- log file (NULL: the client's terminal)
+                own_log INTEGER NOT NULL, -- output is a log file in our state dir
+                state TEXT NOT NULL, reason TEXT,
+                submitted REAL NOT NULL, started REAL, ended REAL, exit_code INTEGER,
+                pid INTEGER, ident TEXT);
+            CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+            CREATE TABLE IF NOT EXISTS users (uid INTEGER PRIMARY KEY, name TEXT, balance REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value REAL);
+            -- A heavy process outside sq caught next to a perf job. `sq blame` shows a job owner
+            -- their uncleared rows; `sq blame clear` only hides them, the job keeps its record.
+            CREATE TABLE IF NOT EXISTS disturbances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job INTEGER NOT NULL, owner INTEGER NOT NULL, job_label TEXT NOT NULL, job_command TEXT NOT NULL,
+                time REAL NOT NULL, resource TEXT NOT NULL, usage TEXT NOT NULL,
+                uid INTEGER NOT NULL, user TEXT NOT NULL, pid INTEGER NOT NULL, command TEXT NOT NULL,
+                cleared INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS disturbances_job ON disturbances(job);""")
+        self.sel = selectors.DefaultSelector()
+        self.jobs = {}  # active jobs by id
+        self.balances = {r["uid"]: r["balance"] for r in self.db.execute("SELECT uid, balance FROM users")}
+        row = self.db.execute("SELECT value FROM meta WHERE key='refilled'").fetchone()
+        self.refilled = row[0] if row else 0.0
+        self.dirty = True
+        self.stop_requested = self.stopping = False
+        now = time.monotonic()
+        self.last_charge = now
+        self.next_tick = self.next_monitor = self.next_persist = now
+        self.cpu_sample = None
+        self.gpu_strikes = {}
+        self.pmon = None
+        self.recover()
+
+    # ---------------------------------------------------------- persistence
+
+    def save(self, job, *columns):
+        self.db.execute(f"UPDATE jobs SET {', '.join(c + '=?' for c in columns)} WHERE id=?",
+                        [job.column(c) for c in columns] + [job.id])
+
+    def save_balances(self):
+        self.db.executemany("UPDATE users SET balance=? WHERE uid=?", [(b, u) for u, b in self.balances.items()])
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('refilled', ?)", (self.refilled,))
+
+    def recover(self):
+        """After a restart: running jobs died with the old daemon; foreground and -o jobs lost
+        their client's descriptors; queued background jobs simply stay queued."""
+        for row in self.db.execute("SELECT * FROM jobs WHERE state IN ('PENDING','RUNNING')").fetchall():
+            job = Job.from_row(row)
+            if job.state == "RUNNING":
+                if job.pid and proc_ident(job.pid) == job.ident:
+                    signal_session(job.pid, signal.SIGKILL)
+                self.mark(job, "LOST", "daemon restarted")
+            elif job.mode == "fg" or not job.own_log:
+                self.mark(job, "CANCELLED", "daemon restarted")
+            else:
+                self.jobs[job.id] = job
+
+    def mark(self, job, state, reason):
+        job.state, job.reason, job.ended, job.env = state, reason, time.time(), None
+        self.save(job, "state", "reason", "ended", "env")
+        log(f"job {job.id} {state.lower()}: {reason}")
+
+    # ---------------------------------------------------------- event loop
+
+    def serve(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(SOCKET_PATH)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o666)  # everybody may submit; the kernel tells us who they are
+        self.listener.listen(64)
+        self.listener.setblocking(False)
+        self.sel.register(self.listener, selectors.EVENT_READ, ("accept", None))
+        wake_r, wake_w = socket.socketpair()
+        wake_r.setblocking(False)
+        wake_w.setblocking(False)
+        signal.set_wakeup_fd(wake_w.fileno())
+        self.sel.register(wake_r, selectors.EVENT_READ, ("wake", wake_r))
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, self.on_stop_signal)
+        log(f"listening on {SOCKET_PATH}" + ("" if self.root else
+            f" (unprivileged: only jobs of uid {os.geteuid()} are accepted)"))
+        while not (self.stopping and not any(j.state == "RUNNING" for j in self.jobs.values())):
+            for key, mask in self.sel.select(self.timeout()):
+                kind, obj = key.data
+                if kind == "accept":
+                    self.accept()
+                elif kind == "conn":
+                    obj.on_event(mask)
+                elif kind == "exit":
+                    self.on_exit(obj)
+                elif kind == "pmon":
+                    self.on_pmon()
+                elif kind == "wake":
+                    with contextlib.suppress(BlockingIOError):
+                        obj.recv(4096)
+            self.periodic()
+        self.charge()
+        self.save_balances()
+        with contextlib.suppress(OSError):
+            os.unlink(SOCKET_PATH)
+        log("stopped")
+
+    def on_stop_signal(self, sig, frame):
+        self.stop_requested = True
+
+    def begin_shutdown(self):
+        self.stopping = True
+        log("stopping: cancelling running jobs; queued background jobs stay queued")
+        self.sel.unregister(self.listener)
+        self.listener.close()
+        for job in list(self.jobs.values()):
+            if job.state == "RUNNING" or job.mode == "fg" or not job.own_log:
+                self.cancel(job, "daemon stopped")
+
+    def timeout(self):
+        now = time.monotonic()
+        deadlines = [self.next_tick, self.next_monitor]
+        for job in self.jobs.values():
+            if job.kill_at:
+                deadlines.append(job.kill_at)
+            if job.leftover_at:
+                deadlines.append(now + 0.1)
+        return max(0.0, min(deadlines) - now)
+
+    def periodic(self):
+        if self.stop_requested and not self.stopping:
+            self.begin_shutdown()
+        now = time.monotonic()
+        for job in list(self.jobs.values()):
+            if job.leftover_at:
+                if not session_members(job.pid, {job.pid}):
+                    self.complete(job)
+                    continue
+                if now >= job.leftover_at:
+                    signal_session(job.pid, signal.SIGKILL)
+                    self.complete(job)
+                    continue
+            if job.kill_at and now >= job.kill_at:
+                signal_session(job.pid, signal.SIGKILL)
+                job.kill_at = now + self.cfg["kill_wait"]
+        if now >= self.next_tick:
+            self.next_tick = now + TICK
+            self.dirty = True
+        if now >= self.next_persist:
+            self.next_persist = now + 10
+            self.charge()
+            self.save_balances()
+        if now >= self.next_monitor:
+            self.next_monitor = now + self.cfg["monitor_interval"]
+            self.monitor()
+        if self.dirty:
+            self.dirty = False
+            self.schedule()
+
+    def accept(self):
+        try:
+            sock, _ = self.listener.accept()
+        except BlockingIOError:
+            return
+        sock.setblocking(False)
+        try:
+            Conn(self, sock)
+        except OSError:
+            sock.close()
+
+    # ---------------------------------------------------------- scheduling and accounting
+
+    def charge(self):
+        now = time.monotonic()
+        running = [j for j in self.jobs.values() if j.state == "RUNNING"]
+        charge_usage(running, now - self.last_charge, self.balances)
+        self.last_charge = now
+
+    def schedule(self):
+        self.charge()
+        if self.stopping:
+            return
+        running = [j for j in self.jobs.values() if j.state == "RUNNING"]
+        pending = sorted((j for j in self.jobs.values() if j.state == "PENDING"), key=lambda j: j.id)
+        if not pending:
+            return
+        cfg = self.cfg
+        start, waiting, refills = plan(running, pending, self.balances, cfg["quota_threshold_hours"] * 3600,
+                                       cfg["refill_hours"] * 3600, cfg["quota_cap_hours"] * 3600)
+        if refills:
+            self.refilled += refills * cfg["refill_hours"] * 3600
+            self.save_balances()
+            log(f"quota refill: +{refills * cfg['refill_hours']:g}h for every user")
+        for job in pending:
+            blocker = waiting.get(job.id)
+            reason = f"waits for {blocker.id}" if blocker else None
+            if blocker and reason != job.reason:
+                job.reason = reason
+                self.save(job, "reason")
+                if job.conn:
+                    job.conn.send({"event": "waiting", "blocker": blocker.id, "blocker_user": blocker.user,
+                                   "blocker_resources": label(blocker.gpu, blocker.cpu)})
+        for job in start:
+            self.start(job)
+
+    def ensure_user(self, uid):
+        if uid not in self.balances:
+            # Every user, including ones we have not met yet, receives every refill.
+            cap = self.cfg["quota_cap_hours"] * 3600
+            self.balances[uid] = min(cap, self.refilled) if cap else self.refilled
+            self.db.execute("INSERT OR REPLACE INTO users VALUES (?, ?, ?)",
+                            (uid, user_name(uid), self.balances[uid]))
+
+    # ---------------------------------------------------------- job lifecycle
+
+    def start(self, job):
+        devnull = os.open(os.devnull, os.O_RDWR)
+        try:
+            if job.mode == "fg":
+                stdin, stdout, stderr = job.fds
+            else:
+                if job.own_log:
+                    try:
+                        job.fds = [os.open(job.output, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)]
+                    except OSError as e:
+                        self.finish(job, "FAILED", None, f"cannot open log: {e.strerror}")
+                        return
+                stdin, stdout, stderr = devnull, job.fds[0], job.fds[0]
+            try:
+                job.proc = subprocess.Popen(
+                    job.argv, env=job.env, stdin=stdin, stdout=stdout, stderr=stderr,
+                    start_new_session=True, umask=job.umask,
+                    preexec_fn=functools.partial(child_setup, job.uid, job.gid, job.groups, job.cwd,
+                                                 job.rlimits or {}, self.root))
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                what = f"{e.filename or job.argv[0]}: {e.strerror}" if isinstance(e, OSError) else str(e)
+                self.message(job, f"sq: cannot run {what}")
+                self.finish(job, "FAILED", 127 if isinstance(e, FileNotFoundError) else 126)
+                return
+        finally:
+            os.close(devnull)
+        job.pid, job.ident = job.proc.pid, proc_ident(job.proc.pid)
+        job.pidfd = os.pidfd_open(job.pid)
+        self.sel.register(job.pidfd, selectors.EVENT_READ, ("exit", job))
+        self.charge()
+        job.state, job.started, job.reason, job.env = "RUNNING", time.time(), None, None
+        self.save(job, "state", "started", "reason", "env", "pid", "ident")
+        if job.mode == "fg":  # the job has its own copies of the terminal now
+            for fd in job.fds:
+                os.close(fd)
+            job.fds = []
+        if job.conn:
+            job.conn.send({"event": "started"})
+        log(f"job {job.id} started: {job.user} [{label(job.gpu, job.cpu)}] pid {job.pid}")
+
+    def on_exit(self, job):
+        if job.pidfd is None or not exited(job.pid):
+            return
+        self.sel.unregister(job.pidfd)
+        os.close(job.pidfd)
+        job.pidfd = None
+        if session_members(job.pid, {job.pid}):
+            # Like slurm: what the job leaves behind dies with it, so its resources really free up.
+            signal_session(job.pid, signal.SIGTERM)
+            job.leftover_at = time.monotonic() + LEFTOVER_WAIT
+        else:
+            self.complete(job)
+
+    def complete(self, job):
+        rc = job.proc.wait()
+        code = rc if rc >= 0 else 128 - rc
+        if job.cancelled or (job.interrupted and code):
+            state = "CANCELLED"
+        else:
+            state = "COMPLETED" if code == 0 else "FAILED"
+        self.finish(job, state, code)
+
+    def finish(self, job, state, code, reason=None):
+        self.charge()
+        if job.pidfd is not None:
+            self.sel.unregister(job.pidfd)
+            os.close(job.pidfd)
+            job.pidfd = None
+        job.state, job.exit_code, job.ended, job.env = state, code, time.time(), None
+        if reason or state != "CANCELLED":
+            job.reason = reason
+        job.kill_at = job.leftover_at = None
+        self.save(job, "state", "exit_code", "ended", "env", "reason")
+        for fd in job.fds:
+            os.close(fd)
+        job.fds = []
+        if job.conn:
+            job.conn.send({"event": "finished", "state": state, "exit_code": code,
+                           "disturbed": len(self.disturbances(job.id))})
+            job.conn.job = None
+            job.conn.finish()
+            job.conn = None
+        self.jobs.pop(job.id, None)
+        self.dirty = True
+        log(f"job {job.id} {state.lower()}" + (f" (exit {code})" if code is not None else "")
+            + (f": {reason}" if reason else ""))
+
+    def cancel(self, job, reason):
+        if job.state == "PENDING":
+            self.finish(job, "CANCELLED", None, reason)
+        elif job.state == "RUNNING" and not job.cancelled:
+            job.cancelled = True
+            job.reason = reason
+            signal_session(job.pid, signal.SIGTERM)
+            job.kill_at = time.monotonic() + (min(self.cfg["kill_wait"], 20) if self.stopping else self.cfg["kill_wait"])
+
+    def message(self, job, text):
+        """Tell a job's owner something: on their terminal, or in the job's log file."""
+        if job.conn:
+            job.conn.send({"event": "message", "text": text})
+            return
+        for fd in job.fds[:1]:
+            with contextlib.suppress(OSError):
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.write(fd, (text + "\n").encode())
+
+    # ---------------------------------------------------------- interference monitor
+
+    def monitor(self):
+        """While perf jobs run, look for heavy processes that did not come through sq."""
+        running = [j for j in self.jobs.values() if j.state == "RUNNING" and j.pid]
+        cpu_perf = [j for j in running if j.cpu == EXCL]
+        gpu_perf = [j for j in running if j.gpu == EXCL]
+        if cpu_perf:
+            self.check_cpu(cpu_perf, {j.pid for j in running})
+        else:
+            self.cpu_sample = None
+        if not gpu_perf:
+            self.gpu_strikes = {}
+        elif self.pmon is None and shutil.which("nvidia-smi"):
+            try:
+                proc = subprocess.Popen(["nvidia-smi", "pmon", "-c", "1", "-s", "u"], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError:
+                return
+            os.set_blocking(proc.stdout.fileno(), False)
+            self.pmon = (proc, bytearray())
+            self.sel.register(proc.stdout, selectors.EVENT_READ, ("pmon", None))
+
+    def outsider(self, pid, sq_sessions):
+        """(uid, pgrp) of a process that is neither part of an sq job nor a system process, else None."""
+        fields = read_stat(pid)
+        try:
+            uid = os.stat(f"/proc/{pid}").st_uid
+        except OSError:
+            return None
+        if fields is None or int(fields[3]) in sq_sessions or int(fields[3]) == 0 or pid == os.getpid():
+            return None
+        if uid < self.cfg["min_uid"] or uid == 65534:
+            return None
+        return uid, int(fields[2])
+
+    def check_cpu(self, victims, sq_sessions):
+        now, ticks = time.monotonic(), {}
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                fields = read_stat(name)
+                if fields:
+                    ticks[int(name)] = (fields[19], int(fields[11]) + int(fields[12]))
+        previous, self.cpu_sample = self.cpu_sample, (now, ticks)
+        if previous is None:
+            return
+        elapsed, before = now - previous[0], previous[1]
+        groups = {}  # (uid, pgrp) -> [cpu ticks, heaviest pid, its ticks]
+        for pid, (start, total) in ticks.items():
+            prev = before.get(pid)
+            used = total - prev[1] if prev and prev[0] == start else total
+            if used <= 0:
+                continue
+            key = self.outsider(pid, sq_sessions)
+            if key is None:
+                continue
+            g = groups.setdefault(key, [0, pid, 0])
+            g[0] += used
+            if used > g[2]:
+                g[1], g[2] = pid, used
+        clk = os.sysconf("SC_CLK_TCK")
+        for (uid, pgrp), (used, top, _) in groups.items():
+            cores = used / clk / elapsed
+            if cores >= self.cfg["cpu_heavy_cores"]:
+                for victim in victims:
+                    self.report(victim, "cpu", f"{cores:.1f} cores", uid, top, pgrp)
+
+    def on_pmon(self):
+        proc, buf = self.pmon
+        try:
+            chunk = os.read(proc.stdout.fileno(), 1 << 16)
+        except BlockingIOError:
+            return
+        if chunk:
+            buf += chunk
+            return
+        self.sel.unregister(proc.stdout)
+        proc.stdout.close()
+        proc.wait()
+        self.pmon = None
+        running = [j for j in self.jobs.values() if j.state == "RUNNING" and j.pid]
+        victims = [j for j in running if j.gpu == EXCL]
+        sq_sessions = {j.pid for j in running}
+        strikes = {}
+        for pid, sm in parse_pmon(buf.decode(errors="replace")):
+            key = self.outsider(pid, sq_sessions) if sm >= self.cfg["gpu_heavy_sm"] else None
+            if key is None:
+                continue
+            ident = (pid, proc_ident(pid))
+            strikes[ident] = self.gpu_strikes.get(ident, 0) + 1
+            if strikes[ident] >= 2:  # one sample is a blip; two in a row is a job
+                for victim in victims:
+                    self.report(victim, "gpu", f"{sm:.0f}% SM", key[0], pid, key[1])
+        self.gpu_strikes = strikes
+
+    def report(self, victim, resource_name, usage, uid, pid, pgrp):
+        key = (resource_name, uid, pgrp)
+        if key in victim.alerted:
+            return
+        victim.alerted.add(key)
+        stamp, user, command = fmt_time(time.time()), user_name(uid), cmdline(pid)
+        alert = (f"{stamp} ALERT: perf job {victim.id} ({victim.user}, {label(victim.gpu, victim.cpu)}) shares "
+                 f"the {resource_name.upper()} with a heavy process that was not submitted through sq: "
+                 f"user {user}, pid {pid}, {usage}: {command}")
+        log(alert)
+        self.append(self.alert_log, alert)
+        self.message(victim, "sq: " + alert)
+        self.append(self.shame_log, f"{stamp}  user={user}  pid={pid}  {resource_name}={usage}  "
+                                    f"disturbed=job {victim.id} ({victim.user})  command: {command}")
+        self.db.execute(
+            "INSERT INTO disturbances (job, owner, job_label, job_command, time, resource, usage, uid, user, pid,"
+            " command) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (victim.id, victim.uid, label(victim.gpu, victim.cpu), victim.name or shlex.join(victim.argv),
+             time.time(), resource_name, usage, uid, user, pid, command))
+
+    @staticmethod
+    def append(path, line):
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        try:
+            os.fchmod(fd, 0o644)
+            os.write(fd, (line + "\n").encode())
+        finally:
+            os.close(fd)
+
+    # ---------------------------------------------------------- requests
+
+    def handle(self, conn, msg):
+        op = msg.get("op")
+        handler = getattr(self, f"op_{op}", None) if isinstance(op, str) else None
+        try:
+            if handler is None:
+                raise RequestError(f"unknown request {op!r}")
+            reply = handler(conn, msg)
+        except RequestError as e:
+            reply = {"ok": False, "error": str(e)}
+        except Exception:
+            log("request failed:\n" + traceback.format_exc())
+            reply = {"ok": False, "error": "internal error (see `journalctl -u sqd`)"}
+        if reply is not None:
+            conn.send(reply)
+            if conn.job is None:
+                conn.finish()
+
+    def find_job(self, jid):
+        row = self.db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        if row is None:
+            raise RequestError(f"no such job: {jid}")
+        return self.jobs.get(jid) or Job.from_row(row)
+
+    def op_submit(self, conn, msg):
+        if self.stopping:
+            raise RequestError("the daemon is shutting down")
+        if not self.root and conn.uid != os.geteuid():
+            raise RequestError("the daemon is not running as root and can only run its own user's jobs")
+        argv, env, cwd = msg.get("argv"), msg.get("env"), msg.get("cwd")
+        if not (isinstance(argv, list) and argv and all(isinstance(a, str) and "\0" not in a for a in argv)):
+            raise RequestError("bad command")
+        if not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+            raise RequestError("bad environment")
+        if not (isinstance(cwd, str) and os.path.isabs(cwd)):
+            raise RequestError("bad working directory")
+        gpu, cpu, mode = msg.get("gpu"), msg.get("cpu"), msg.get("mode")
+        if gpu not in (NONE, SHARED, EXCL) or cpu not in (NONE, SHARED, EXCL) or not (gpu or cpu):
+            raise RequestError("bad resources")
+        if mode not in ("fg", "bg"):
+            raise RequestError("bad mode")
+        rlimits = {k: v for k, v in (msg.get("rlimits") or {}).items()
+                   if k in RLIMITS and hasattr(resource, k) and isinstance(v, list) and len(v) == 2
+                   and all(isinstance(x, int) for x in v)}
+        output = msg.get("output") if isinstance(msg.get("output"), str) else None
+        fds = conn.take_fds(3 if mode == "fg" else 1 if output else 0)
+        job = Job(uid=conn.uid, gid=conn.gid, groups=conn.groups, user=user_name(conn.uid),
+                  name=msg["name"] if isinstance(msg.get("name"), str) else None, argv=argv, cwd=cwd, env=env,
+                  umask=msg["umask"] & 0o777 if isinstance(msg.get("umask"), int) else 0o022, rlimits=rlimits,
+                  gpu=gpu, cpu=cpu, mode=mode, output=output, own_log=int(mode == "bg" and not output),
+                  state="PENDING", submitted=time.time())
+        job.fds = fds
+        job.id = self.db.execute(
+            f"INSERT INTO jobs ({', '.join(Job.COLUMNS[1:])}) VALUES ({', '.join('?' * (len(Job.COLUMNS) - 1))})",
+            [job.column(c) for c in Job.COLUMNS[1:]]).lastrowid
+        if job.own_log:
+            job.output = os.path.join(self.job_logs, f"{job.id}.log")
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(job.output)
+            fd = os.open(job.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            if self.root:
+                os.fchown(fd, job.uid, job.gid)
+            os.close(fd)
+            self.save(job, "output")
+        self.ensure_user(job.uid)
+        self.jobs[job.id] = job
+        if mode == "fg":
+            job.conn, conn.job = conn, job
+        self.dirty = True
+        log(f"job {job.id} queued: {job.user} [{label(gpu, cpu)}] {mode}")
+        return {"ok": True, "id": job.id, "output": job.output}
+
+    def op_signal(self, conn, msg):
+        job, name = conn.job, msg.get("sig")
+        if job is None or name not in SIGNALS:
+            return None
+        if job.state == "PENDING":
+            if name in STOPPING_SIGNALS:
+                self.cancel(job, f"SIG{name} while queued")
+        elif job.state == "RUNNING" and job.pidfd is not None:
+            if name in STOPPING_SIGNALS:
+                job.interrupted = True
+            try:
+                os.killpg(job.pid, getattr(signal, f"SIG{name}"))  # like a terminal: the foreground group
+            except (ProcessLookupError, PermissionError):
+                pass
+        return None
+
+    def op_list(self, conn, msg):
+        if msg.get("all"):
+            rows = self.db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+            jobs = [self.jobs.get(r["id"]) or Job.from_row(r) for r in rows]
+        else:
+            jobs = sorted(self.jobs.values(), key=lambda j: j.id)
+        counts = dict(self.db.execute("SELECT job, COUNT(*) FROM disturbances GROUP BY job").fetchall())
+        return {"ok": True, "jobs": [dict(j.public(conn.uid), disturbed=counts.get(j.id, 0)) for j in jobs]}
+
+    def op_info(self, conn, msg):
+        ids = msg.get("ids")
+        if not (isinstance(ids, list) and all(isinstance(i, int) for i in ids)):
+            raise RequestError("bad job ids")
+        return {"ok": True, "jobs": [dict(self.find_job(i).public(conn.uid), disturbed=self.disturbances(i))
+                                     for i in ids]}
+
+    def disturbances(self, jid, owner=None):
+        if jid is None:  # `sq blame`: everything not yet cleared, for one owner or (root) everyone
+            rows = self.db.execute("SELECT * FROM disturbances WHERE cleared=0"
+                                   + ("" if owner == 0 else " AND owner=?") + " ORDER BY id",
+                                   () if owner == 0 else (owner,))
+        else:
+            rows = self.db.execute("SELECT * FROM disturbances WHERE job=? ORDER BY id", (jid,))
+        return [{k: r[k] for k in ("job", "owner", "job_label", "job_command", "time", "resource", "usage",
+                                   "user", "pid", "command")} for r in rows.fetchall()]
+
+    def op_blame(self, conn, msg):
+        if msg.get("clear"):
+            where = "cleared=0" + ("" if conn.uid == 0 else f" AND owner={int(conn.uid)}")
+            n = self.db.execute(f"UPDATE disturbances SET cleared=1 WHERE {where}").rowcount
+            return {"ok": True, "cleared": n}
+        return {"ok": True, "disturbances": self.disturbances(None, conn.uid)}
+
+    def op_cancel(self, conn, msg):
+        if msg.get("all"):
+            ids = sorted(j.id for j in self.jobs.values() if j.uid == conn.uid)
+        else:
+            ids = msg.get("ids")
+            if not (isinstance(ids, list) and all(isinstance(i, int) for i in ids)):
+                raise RequestError("bad job ids")
+        messages, all_ok = [], True
+        for jid in ids:
+            job = self.jobs.get(jid)
+            row = None if job else self.db.execute("SELECT state, uid FROM jobs WHERE id=?", (jid,)).fetchone()
+            if job is None and row is None:
+                messages.append(f"no such job: {jid}")
+                all_ok = False
+            elif conn.uid not in (job.uid if job else row["uid"], 0):
+                messages.append(f"job {jid} belongs to {job.user if job else user_name(row['uid'])}")
+                all_ok = False
+            elif job is None:
+                messages.append(f"Job {jid} already finished ({row['state']})")
+            elif job.state == "PENDING":
+                self.cancel(job, f"cancelled by {user_name(conn.uid)}")
+                messages.append(f"Cancelled job {jid}")
+            else:
+                self.cancel(job, f"cancelled by {user_name(conn.uid)}")
+                messages.append(f"Cancelling job {jid}")
+        return {"ok": True, "messages": messages, "all_ok": all_ok}
+
+    def op_quota(self, conn, msg):
+        self.charge()
+        counts = {}
+        for j in self.jobs.values():
+            c = counts.setdefault(j.uid, {"running": 0, "pending": 0})
+            c[j.state.lower()] += 1
+        users = [dict(uid=u, user=user_name(u), balance=b, **counts.get(u, {"running": 0, "pending": 0}))
+                 for u, b in sorted(self.balances.items(), key=lambda x: -x[1])]
+        cfg = self.cfg
+        return {"ok": True, "users": users, "threshold_hours": cfg["quota_threshold_hours"],
+                "refill_hours": cfg["refill_hours"], "cap_hours": cfg["quota_cap_hours"]}
+
+    def op_shame(self, conn, msg):
+        lines = msg.get("lines") if isinstance(msg.get("lines"), int) else 20
+        try:
+            with open(self.shame_log, errors="replace") as f:
+                tail = f.read().splitlines()[-max(lines, 0):] if lines else []
+        except FileNotFoundError:
+            tail = []
+        return {"ok": True, "lines": tail}
+
+    def op_clean(self, conn, msg):
+        where = "state NOT IN ('PENDING','RUNNING')" + ("" if conn.uid == 0 else f" AND uid={int(conn.uid)}")
+        rows = self.db.execute(f"SELECT output, own_log FROM jobs WHERE {where}").fetchall()
+        self.db.execute(f"DELETE FROM jobs WHERE {where}")
+        for r in rows:
+            if r["own_log"] and r["output"]:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(r["output"])
+        return {"ok": True, "removed": len(rows)}
+
+
+def log(msg):
+    print(f"sqd: {msg}", file=sys.stderr, flush=True)
+
+
+def cmd_daemon(args):
+    if args:
+        raise SqError("daemon takes no arguments")
+    Daemon().serve()
+    return 0
+
+
+# ======================================================================= main
+
+COMMANDS = {
+    "ls": cmd_ls, "q": cmd_ls, "queue": cmd_ls,
+    "log": cmd_log, "logs": cmd_log,
+    "wait": cmd_wait,
+    "cancel": cmd_cancel, "kill": cmd_cancel,
+    "info": cmd_info, "show": cmd_info,
+    "quota": cmd_quota,
+    "shame": cmd_shame,
+    "blame": cmd_blame,
+    "clean": cmd_clean,
+    "daemon": cmd_daemon,
+}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    try:
+        if argv[0] in COMMANDS:
+            return COMMANDS[argv[0]](argv[1:])
+        if argv[0] in ("gpu", "cpu", "perf", "--") or argv[0].startswith("-"):
+            return cmd_submit(argv)
+        raise SqError(f"unknown command {argv[0]!r} (see `sq -h`)")
+    except SqError as e:
+        note(str(e))
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 141
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

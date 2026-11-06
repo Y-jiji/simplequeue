@@ -1,0 +1,32 @@
+[Unit]
+Description=sq shared job queue
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/bin/sq daemon
+Environment=PYTHONUNBUFFERED=1
+RuntimeDirectory=sq
+RuntimeDirectoryMode=0755
+StateDirectory=sq
+StateDirectoryMode=0711
+LogsDirectory=sq
+LogsDirectoryMode=0755
+# Jobs run inside this unit: one OOM-killed job must not take the whole queue down,
+# and job threads/processes must not hit a service-sized task limit.
+OOMPolicy=continue
+TasksMax=infinity
+# Jobs get exactly their submitter's limits; these are only the ceilings.
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+LimitSTACK=infinity
+LimitCORE=infinity
+LimitNPROC=infinity
+# Stop: SIGTERM to sqd, which cancels running jobs (SIGTERM, then SIGKILL) and exits.
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
